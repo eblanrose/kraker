@@ -1,1 +1,3 @@
 *.o
+certs/
+*kraker_server*

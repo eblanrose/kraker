@@ -1,4 +1,5 @@
 #include "kraker.h"
+#include "kraker_tls.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,7 @@
 #include <unistd.h>
 
 #define PORT 8888
+#define TLS_PORT 8443
 
 KrakerResponse* index_handler(KrakerRequest *req) {
     (void)req;
@@ -101,21 +103,99 @@ KrakerResponse* index_handler(KrakerRequest *req) {
 }
 
 
-int main() {
-    kraker_route("GET", "/", index_handler);
-    kraker_route("GET", "/*", index_handler);
-    
-    if (!kraker_start_server(PORT)) {
-        kraker_free_routes();
+static void print_usage(const char *argv0) {
+    printf(
+        "Kraker v%s\n"
+        "Usage: %s [options]\n"
+        "\n"
+        "Options:\n"
+        "  --port N        Plain HTTP port (default %d)\n"
+        "  --no-http       Disable plain HTTP\n"
+        "  --tls           Enable HTTPS\n"
+        "  --tls-port N    HTTPS port (default %d)\n"
+        "  --cert FILE     Certificate, PEM or DER (default certs/cert.pem)\n"
+        "  --key FILE      RSA private key, PKCS#1/PKCS#8 PEM or DER\n"
+        "                  (default certs/key.pem)\n"
+        "  -h, --help      Show this help\n",
+        KRAKER_VERSION, argv0, PORT, TLS_PORT);
+}
+
+int main(int argc, char **argv) {
+    int http_port = PORT;
+    int tls_port = TLS_PORT;
+    int http_enabled = 1;
+    int tls_enabled = 0;
+    const char *cert_path = "certs/cert.pem";
+    const char *key_path = "certs/key.pem";
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            http_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--tls-port") == 0 && i + 1 < argc) {
+            tls_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) {
+            cert_path = argv[++i];
+        } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+            key_path = argv[++i];
+        } else if (strcmp(argv[i], "--tls") == 0) {
+            tls_enabled = 1;
+        } else if (strcmp(argv[i], "--no-http") == 0) {
+            http_enabled = 0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "kraker: unknown option '%s'\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!http_enabled && !tls_enabled) {
+        fprintf(stderr, "kraker: nothing to serve (HTTP disabled and TLS off)\n");
+        return 2;
+    }
+
+    if (tls_enabled && kraker_tls_load(cert_path, key_path) != 0) {
+        fprintf(stderr, "kraker: failed to load TLS certificate/key\n");
         return 1;
     }
-    
+
+    kraker_route("GET", "/", index_handler);
+    kraker_route("GET", "/*", index_handler);
+
+    int started = 0;
+    if (http_enabled) {
+        if (!kraker_start_server(http_port)) {
+            kraker_free_routes();
+            kraker_tls_unload();
+            return 1;
+        }
+        started = 1;
+    }
+    if (tls_enabled) {
+        if (!kraker_start_tls_server(tls_port)) {
+            kraker_stop_server();
+            kraker_free_routes();
+            kraker_tls_unload();
+            return 1;
+        }
+        started = 1;
+    }
+
+    if (!started) {
+        kraker_free_routes();
+        kraker_tls_unload();
+        return 1;
+    }
+
     getchar();
-    
+
     kraker_stop_server();
     kraker_free_routes();
+    kraker_tls_unload();
     printf("Goodbye!\n");
-    
+
     return 0;
 }
 

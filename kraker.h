@@ -104,6 +104,7 @@ void kraker_response_free(KrakerResponse *resp);
 
 
 int kraker_start_server(int port);
+int kraker_start_tls_server(int port);
 void kraker_stop_server(void);
 
 #endif

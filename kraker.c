@@ -1,4 +1,5 @@
 #include "kraker.h"
+#include "kraker_tls.h"
 #include <stdlib.h>
 #include <string.h>
 #include <regex.h>
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
+#include <signal.h>
 
 
 typedef struct Template {
@@ -28,6 +30,8 @@ typedef struct Route {
 
 struct HTTPConnection {
     int sockfd;
+    int use_tls;
+    assl_ssl *ssl;
     char *request;
     size_t request_len;
     char method[16];
@@ -42,14 +46,33 @@ struct HTTPConnection {
 static Template *templates = NULL;
 static Route *routes = NULL;
 
-static struct {
+typedef struct {
     int port;
-    int server_fd;
-    int running;
+    int fd;
+    int tls;
     pthread_t thread;
+} ServerListener;
+
+static struct {
+    int running;
     unsigned long requests_served;
     unsigned long bytes_transferred;
 } server = {0};
+
+static ServerListener http_listener = {0, -1, 0, 0};
+static ServerListener tls_listener = {0, -1, 1, 0};
+
+static ssize_t conn_read(HTTPConnection *conn, void *buf, size_t len) {
+    if (conn->use_tls)
+        return kraker_tls_recv(conn->ssl, conn->sockfd, buf, len);
+    return recv(conn->sockfd, buf, len, 0);
+}
+
+static ssize_t conn_write(HTTPConnection *conn, const void *buf, size_t len) {
+    if (conn->use_tls)
+        return kraker_tls_send(conn->ssl, conn->sockfd, buf, len);
+    return send(conn->sockfd, buf, len, 0);
+}
 
 
 const char* kraker_get_post_body(void *connection) {
@@ -561,8 +584,8 @@ static void handle_http_request(HTTPConnection *conn) {
                 char *buffer = malloc(content_len + 1);
                 int total_read = 0;
                 while (total_read < content_len) {
-                    int n = recv(conn->sockfd, buffer + total_read, 
-                                 content_len - total_read, 0);
+                    int n = conn_read(conn, buffer + total_read, 
+                                      content_len - total_read);
                     if (n <= 0) break;
                     total_read += n;
                 }
@@ -606,7 +629,7 @@ static void handle_http_request(HTTPConnection *conn) {
         resp->body
     );
     
-    send(conn->sockfd, response, len, 0);
+    conn_write(conn, response, len);
     
     server.requests_served++;
     server.bytes_transferred += len;
@@ -618,9 +641,18 @@ static void* client_handler(void *arg) {
     HTTPConnection conn = *(HTTPConnection*)arg;
     free(arg);
     
+    if (conn.use_tls) {
+        if (kraker_tls_accept(conn.sockfd, &conn.ssl) != 0) {
+            fprintf(stderr, "kraker tls: handshake failed\n");
+            close(conn.sockfd);
+            return NULL;
+        }
+    }
+    
     char buffer[65536];
-    int n = recv(conn.sockfd, buffer, sizeof(buffer) - 1, 0);
+    int n = conn_read(&conn, buffer, sizeof(buffer) - 1);
     if (n <= 0) {
+        if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
         close(conn.sockfd);
         return NULL;
     }
@@ -637,22 +669,23 @@ static void* client_handler(void *arg) {
             "Content-Length: 11\r\n"
             "\r\n"
             "Bad Request";
-        send(conn.sockfd, bad_request, strlen(bad_request), 0);
+        conn_write(&conn, bad_request, strlen(bad_request));
     }
     
     free(conn.request);
+    if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
     close(conn.sockfd);
     return NULL;
 }
 
 static void* server_loop(void *arg) {
-    (void)arg;
+    ServerListener *listener = (ServerListener*)arg;
     
     while (server.running) {
         struct sockaddr_in client_addr;
         socklen_t addr_len = sizeof(client_addr);
         
-        int client_fd = accept(server.server_fd, (struct sockaddr*)&client_addr, &addr_len);
+        int client_fd = accept(listener->fd, (struct sockaddr*)&client_addr, &addr_len);
         if (client_fd < 0) {
             if (server.running) {
                 usleep(10000);
@@ -662,6 +695,8 @@ static void* server_loop(void *arg) {
         
         HTTPConnection *conn = malloc(sizeof(HTTPConnection));
         conn->sockfd = client_fd;
+        conn->use_tls = listener->tls;
+        conn->ssl = NULL;
         conn->client_addr = client_addr;
         conn->request = NULL;
         conn->request_len = 0;
@@ -674,20 +709,15 @@ static void* server_loop(void *arg) {
     return NULL;
 }
 
-int kraker_start_server(int port) {
-    if (server.running) {
-        fprintf(stderr, "⚠ - Server already running\n");
-        return 0;
-    }
-    
-    server.server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server.server_fd < 0) {
+static int start_listener(ServerListener *listener, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
         perror("socket");
         return 0;
     }
     
     int opt = 1;
-    setsockopt(server.server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -695,24 +725,40 @@ int kraker_start_server(int port) {
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(port);
     
-    if (bind(server.server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("bind");
-        close(server.server_fd);
+        close(fd);
         return 0;
     }
     
-    if (listen(server.server_fd, 10) < 0) {
+    if (listen(fd, 10) < 0) {
         perror("listen");
-        close(server.server_fd);
+        close(fd);
         return 0;
     }
     
-    server.port = port;
+    listener->port = port;
+    listener->fd = fd;
+    if (!server.running) {
+        server.requests_served = 0;
+        server.bytes_transferred = 0;
+    }
     server.running = 1;
-    server.requests_served = 0;
-    server.bytes_transferred = 0;
+    pthread_create(&listener->thread, NULL, server_loop, listener);
+    return 1;
+}
+
+int kraker_start_server(int port) {
+    signal(SIGPIPE, SIG_IGN);
     
-    pthread_create(&server.thread, NULL, server_loop, NULL);
+    if (http_listener.fd >= 0) {
+        fprintf(stderr, "\u26a0 - HTTP server already running\n");
+        return 0;
+    }
+    
+    if (!start_listener(&http_listener, port)) {
+        return 0;
+    }
     
     printf("\n");
     printf("Kraker v%s                 \n", KRAKER_VERSION);
@@ -723,12 +769,49 @@ int kraker_start_server(int port) {
     return 1;
 }
 
+int kraker_start_tls_server(int port) {
+    signal(SIGPIPE, SIG_IGN);
+    
+    if (tls_listener.fd >= 0) {
+        fprintf(stderr, "\u26a0 - HTTPS server already running\n");
+        return 0;
+    }
+    if (!kraker_tls_ready()) {
+        fprintf(stderr, "kraker: no TLS certificate loaded "
+                        "(call kraker_tls_load first)\n");
+        return 0;
+    }
+    
+    if (!start_listener(&tls_listener, port)) {
+        return 0;
+    }
+    
+    printf("\n");
+    printf("Kraker v%s (TLS)           \n", KRAKER_VERSION);
+    printf("IP: https://localhost:%d                       \n", port);
+    printf("Ctrl+C to stop");
+    printf("\n");
+    
+    return 1;
+}
+
 void kraker_stop_server(void) {
     if (!server.running) return;
     
     server.running = 0;
-    close(server.server_fd);
-    pthread_join(server.thread, NULL);
+    
+    if (http_listener.fd >= 0) {
+        shutdown(http_listener.fd, SHUT_RDWR);
+        close(http_listener.fd);
+        pthread_join(http_listener.thread, NULL);
+        http_listener.fd = -1;
+    }
+    if (tls_listener.fd >= 0) {
+        shutdown(tls_listener.fd, SHUT_RDWR);
+        close(tls_listener.fd);
+        pthread_join(tls_listener.thread, NULL);
+        tls_listener.fd = -1;
+    }
     
     printf("- Requests served: %lu                            \n", server.requests_served);
     printf("- Bytes transferred: %lu                          \n", server.bytes_transferred);
