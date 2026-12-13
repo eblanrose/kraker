@@ -41,7 +41,9 @@ typedef struct {
     int status_code;
     char *content_type;
     char *body;
+    size_t body_len;      /* binary-safe length of body */
     yyjson_doc *json_doc;
+    char *extra_headers;  /* optional, newline separated */
 } KrakerResponse;
 
 typedef KrakerResponse* (*RouteHandler)(KrakerRequest *req);
@@ -49,6 +51,11 @@ typedef KrakerResponse* (*RouteHandler)(KrakerRequest *req);
 
 const char* kraker_get_post_body(void *connection);
 size_t kraker_get_post_body_len(void *connection);
+
+/* Request introspection (valid for the lifetime of the request). */
+const char* kraker_get_header(void *connection, const char *name);
+const char* kraker_get_query(void *connection);
+const char* kraker_get_path(void *connection);
 
 
 KrakerPage* kraker_init(void);
@@ -100,6 +107,10 @@ KrakerResponse* kraker_response_html(int status, const char *html);
 KrakerResponse* kraker_response_json(int status, yyjson_doc *doc);
 KrakerResponse* kraker_response_text(int status, const char *text);
 KrakerResponse* kraker_response_error(int status, const char *message);
+KrakerResponse* kraker_response_raw(int status, const char *content_type,
+                                    const void *data, size_t len);
+void kraker_response_add_header(KrakerResponse *resp, const char *name,
+                                const char *value);
 void kraker_response_free(KrakerResponse *resp);
 
 

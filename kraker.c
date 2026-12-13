@@ -38,13 +38,19 @@ struct HTTPConnection {
     char uri[1024];
     char version[16];
     char *headers;
+    char *headers_end;
+    char *query;
     char *body;
+    char *body_alloc;      /* the decoded body when it was chunked */
     size_t body_len;
     struct sockaddr_in client_addr;
 };
 
 static Template *templates = NULL;
 static Route *routes = NULL;
+
+static const char* find_header(char *headers, char *block_end,
+                               const char *name);
 
 typedef struct {
     int port;
@@ -74,6 +80,21 @@ static ssize_t conn_write(HTTPConnection *conn, const void *buf, size_t len) {
     return send(conn->sockfd, buf, len, 0);
 }
 
+/* Write the whole buffer, coping with partial writes. */
+static int conn_write_all(HTTPConnection *conn, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t left = len;
+
+    while (left > 0) {
+        ssize_t n = conn_write(conn, p, left);
+        if (n <= 0) return -1;
+        p += n;
+        left -= (size_t)n;
+    }
+
+    return 0;
+}
+
 
 const char* kraker_get_post_body(void *connection) {
     if (!connection) return NULL;
@@ -85,6 +106,24 @@ size_t kraker_get_post_body_len(void *connection) {
     if (!connection) return 0;
     HTTPConnection *conn = (HTTPConnection*)connection;
     return conn->body_len;
+}
+
+const char* kraker_get_header(void *connection, const char *name) {
+    if (!connection || !name) return NULL;
+    HTTPConnection *conn = (HTTPConnection*)connection;
+    return find_header(conn->headers, conn->headers_end, name);
+}
+
+const char* kraker_get_query(void *connection) {
+    if (!connection) return NULL;
+    HTTPConnection *conn = (HTTPConnection*)connection;
+    return conn->query;
+}
+
+const char* kraker_get_path(void *connection) {
+    if (!connection) return NULL;
+    HTTPConnection *conn = (HTTPConnection*)connection;
+    return conn->uri;
 }
 
 
@@ -372,6 +411,10 @@ void kraker_route(const char *method, const char *pattern, RouteHandler handler)
             strcat(regex_pattern, "([^/]+)");
             p++;
             while (*p && *p != '/') p++;
+        } else if (*p == '*') {
+            /* A star matches the rest of the path. */
+            strcat(regex_pattern, ".*");
+            p++;
         } else {
             char buf[2] = {*p, 0};
             strcat(regex_pattern, buf);
@@ -393,16 +436,20 @@ static TemplateContext* parse_params(const char *pattern, const char *url) {
     char value[256];
     
     while (*p && *u) {
+        if (*p == '*') {
+            /* The rest of the path is matched by the star. */
+            break;
+        }
         if (*p == ':') {
             p++;
             int i = 0;
             while (*p && *p != '/') key[i++] = *p++;
             key[i] = '\0';
-            
+
             int j = 0;
             while (*u && *u != '/') value[j++] = *u++;
             value[j] = '\0';
-            
+
             ctx = kraker_template_context_add(ctx, key, value);
         } else {
             if (*p != *u) {
@@ -413,7 +460,8 @@ static TemplateContext* parse_params(const char *pattern, const char *url) {
             u++;
         }
     }
-    
+
+    if (*p == '*') return ctx;
     if (*p == '\0' && *u == '\0') return ctx;
     kraker_template_context_free(ctx);
     return NULL;
@@ -430,7 +478,8 @@ KrakerResponse* kraker_handle_request(const char *method, const char *url,
                     .connection = connection,
                     .method = (char*)method,
                     .url = (char*)url,
-                    .query_string = NULL,
+                    .query_string = connection
+                        ? ((HTTPConnection*)connection)->query : NULL,
                     .json_body = NULL,
                     .params = parse_params(current->pattern, url)
                 };
@@ -464,7 +513,9 @@ KrakerResponse* kraker_response_html(int status, const char *html) {
     resp->status_code = status;
     resp->content_type = strdup("text/html; charset=utf-8");
     resp->body = strdup(html);
+    resp->body_len = strlen(html);
     resp->json_doc = NULL;
+    resp->extra_headers = NULL;
     return resp;
 }
 
@@ -473,7 +524,9 @@ KrakerResponse* kraker_response_json(int status, yyjson_doc *doc) {
     resp->status_code = status;
     resp->content_type = strdup("application/json; charset=utf-8");
     resp->body = yyjson_write(doc, 0, NULL);
+    resp->body_len = resp->body ? strlen(resp->body) : 0;
     resp->json_doc = doc;
+    resp->extra_headers = NULL;
     return resp;
 }
 
@@ -482,7 +535,24 @@ KrakerResponse* kraker_response_text(int status, const char *text) {
     resp->status_code = status;
     resp->content_type = strdup("text/plain; charset=utf-8");
     resp->body = strdup(text);
+    resp->body_len = strlen(text);
     resp->json_doc = NULL;
+    resp->extra_headers = NULL;
+    return resp;
+}
+
+KrakerResponse* kraker_response_raw(int status, const char *content_type,
+                                    const void *data, size_t len) {
+    KrakerResponse *resp = malloc(sizeof(KrakerResponse));
+    resp->status_code = status;
+    resp->content_type = strdup(content_type ? content_type
+                                             : "application/octet-stream");
+    resp->body = malloc(len + 1);
+    if (resp->body && len) memcpy(resp->body, data, len);
+    if (resp->body) resp->body[len] = '\0';
+    resp->body_len = len;
+    resp->json_doc = NULL;
+    resp->extra_headers = NULL;
     return resp;
 }
 
@@ -501,14 +571,40 @@ KrakerResponse* kraker_response_error(int status, const char *message) {
     yyjson_mut_doc_free(doc);
     
     resp->body = yyjson_write(immut_doc, 0, NULL);
+    resp->body_len = resp->body ? strlen(resp->body) : 0;
     resp->json_doc = immut_doc;
+    resp->extra_headers = NULL;
     return resp;
+}
+
+void kraker_response_add_header(KrakerResponse *resp, const char *name,
+                                const char *value) {
+    if (!resp || !name || !value) return;
+
+    char line[1024];
+    int n = snprintf(line, sizeof line, "%s: %s\n", name, value);
+    if (n < 0 || (size_t)n >= sizeof line) return;
+
+    if (!resp->extra_headers) {
+        resp->extra_headers = strdup(line);
+        return;
+    }
+
+    size_t len = strlen(resp->extra_headers);
+    char *tmp = malloc(len + (size_t)n + 1);
+    if (!tmp) return;
+
+    memcpy(tmp, resp->extra_headers, len);
+    memcpy(tmp + len, line, (size_t)n + 1);
+    free(resp->extra_headers);
+    resp->extra_headers = tmp;
 }
 
 void kraker_response_free(KrakerResponse *resp) {
     if (!resp) return;
     if (resp->content_type) free(resp->content_type);
     if (resp->body) free(resp->body);
+    if (resp->extra_headers) free(resp->extra_headers);
     if (resp->json_doc) yyjson_doc_free(resp->json_doc);
     free(resp);
 }
@@ -521,126 +617,324 @@ static void get_http_date(char *buf, size_t size) {
 
 static int parse_http_request(HTTPConnection *conn) {
     char *p = conn->request;
-    
+
     if (sscanf(p, "%15s %1023s %15s", conn->method, conn->uri, conn->version) != 3) {
         return 0;
     }
-    
+
+    /* Split the request target into path and query string. */
+    conn->query = NULL;
+    char *qm = strchr(conn->uri, '?');
+    if (qm) {
+        *qm = '\0';
+        conn->query = qm + 1;
+    }
+
     char *headers_end = strstr(p, "\r\n\r\n");
     if (!headers_end) {
         headers_end = strstr(p, "\n\n");
         if (!headers_end) return 0;
     }
-    
-    conn->headers = p + strlen(conn->method) + strlen(conn->uri) + 
-                    strlen(conn->version) + 3;
+
+    conn->headers = p + strlen(conn->method) + strlen(conn->uri) +
+                    strlen(conn->version) + 4;
     *headers_end = '\0';
+    conn->headers_end = headers_end;
     headers_end += 4;
-    
+
     conn->body = headers_end;
-    conn->body_len = conn->request_len - (headers_end - conn->request);
-    
+    conn->body_len = conn->request_len - (size_t)(headers_end - conn->request);
+
     return 1;
 }
 
-static char* get_header(HTTPConnection *conn, const char *name) {
-    if (!conn->headers) return NULL;
-    
-    char *p = conn->headers;
-    char search[64];
-    snprintf(search, sizeof(search), "%s:", name);
-    
-    while (*p) {
-        if (strncasecmp(p, search, strlen(search)) == 0) {
-            p += strlen(search);
-            while (*p == ' ' || *p == '\t') p++;
-            char *end = strstr(p, "\r\n");
-            if (!end) end = strchr(p, '\n');
-            if (!end) return NULL;
-            size_t len = end - p;
-            char *value = malloc(len + 1);
-            strncpy(value, p, len);
-            value[len] = '\0';
-            return value;
+/* Case-insensitive lookup of a request header.
+ *
+ * The returned pointer points into the connection's request buffer and the
+ * value is terminated in place, so it stays valid for the whole request.
+ * Looking a header up twice is safe, the value is not cut twice. */
+static const char* find_header(char *headers, char *block_end,
+                               const char *name) {
+    if (!headers || !name || !block_end) return NULL;
+
+    size_t nlen = strlen(name);
+    char *p = headers;
+
+    while (p < block_end) {
+        /* A line ends with CRLF, the last one at the end of the block. A
+         * value that an earlier lookup terminated ends the line as well. */
+        char *eol = strstr(p, "\r\n");
+        char *nul = strchr(p, '\0');
+
+        char *end = (eol && eol < block_end) ? eol : block_end;
+        if (nul && nul < end) end = nul;
+
+        size_t line_len = (size_t)(end - p);
+
+        if (line_len > nlen && strncasecmp(p, name, nlen) == 0 &&
+            p[nlen] == ':') {
+            char *v = p + nlen + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            if (end < block_end) end[0] = '\0';   /* terminate the value */
+            return v;
         }
-        p = strstr(p, "\r\n");
-        if (!p) break;
-        p += 2;
+
+        p = end + 1;
+        if (p < block_end && *p == '\n') p++;
     }
+
     return NULL;
+}
+
+static char* get_header(HTTPConnection *conn, const char *name) {
+    const char *v = find_header(conn->headers, conn->headers_end, name);
+    if (!v) return NULL;
+    return strdup(v);
+}
+
+/* A small buffered reader for the chunked transfer encoding. */
+typedef struct {
+    HTTPConnection *conn;
+    const char *pending;   /* bytes that came with the header block */
+    size_t pending_len;
+    size_t pending_pos;
+    char buf[4096];
+    size_t len;
+    size_t pos;
+} chunk_reader;
+
+static int chunk_fill(chunk_reader *r) {
+    if (r->pos < r->len) return 1;
+
+    r->pos = r->len = 0;
+    ssize_t n = conn_read(r->conn, r->buf, sizeof r->buf);
+    if (n <= 0) return 0;
+    r->len = (size_t)n;
+    return 1;
+}
+
+static int chunk_getc(chunk_reader *r) {
+    if (r->pending_pos < r->pending_len)
+        return (unsigned char)r->pending[r->pending_pos++];
+
+    if (!chunk_fill(r)) return -1;
+    return (unsigned char)r->buf[r->pos++];
+}
+
+/* Reads a line of the chunk header, without the line ending. */
+static int chunk_read_line(chunk_reader *r, char *out, size_t outsz) {
+    size_t n = 0;
+
+    for (;;) {
+        int c = chunk_getc(r);
+        if (c < 0) return -1;
+        if (c == '\n') break;
+        if (n + 1 < outsz) out[n++] = (char)c;
+    }
+
+    if (n > 0 && out[n - 1] == '\r') n--;
+    out[n] = '\0';
+    return 0;
+}
+
+/* Reads a body that is sent with the chunked transfer encoding and stores
+ * the decoded data in a fresh buffer.
+ *
+ * 'pending' holds the bytes that were read together with the header block,
+ * they are the beginning of the chunked stream. */
+static int read_chunked_body(HTTPConnection *conn, const char *pending,
+                              size_t pending_len, char **out,
+                              size_t *out_len) {
+    chunk_reader reader = { conn, pending, pending_len, 0, {0}, 0, 0 };
+    char line[256];
+    char *data = NULL;
+    size_t len = 0, cap = 0;
+
+    for (;;) {
+        if (chunk_read_line(&reader, line, sizeof line) != 0) {
+            free(data);
+            return -1;
+        }
+
+        /* the chunk size, maybe followed by extensions */
+        char *end = line;
+        while (*end && *end != ';') end++;
+        char *stop = NULL;
+        long size = strtol(line, &stop, 16);
+        if (stop == line || size < 0) {
+            free(data);
+            return -1;
+        }
+
+        if (size == 0) {
+            /* the trailer, it ends with an empty line */
+            for (;;) {
+                if (chunk_read_line(&reader, line, sizeof line) != 0) break;
+                if (line[0] == '\0') break;
+            }
+            break;
+        }
+
+        if (len + (size_t)size + 1 > cap) {
+            size_t ncap = cap ? cap : 8192;
+            while (ncap < len + (size_t)size + 1) ncap *= 2;
+            char *tmp = realloc(data, ncap);
+            if (!tmp) {
+                free(data);
+                return -1;
+            }
+            data = tmp;
+            cap = ncap;
+        }
+
+        for (long i = 0; i < size; i++) {
+            int c = chunk_getc(&reader);
+            if (c < 0) {
+                free(data);
+                return -1;
+            }
+            data[len++] = (char)c;
+        }
+
+        /* the line ending after the chunk */
+        int c = chunk_getc(&reader);
+        if (c == '\r') c = chunk_getc(&reader);
+        if (c != '\n') {
+            free(data);
+            return -1;
+        }
+    }
+
+    if (!data) {
+        data = malloc(1);
+        if (!data) return -1;
+    }
+    data[len] = '\0';
+
+    *out = data;
+    *out_len = len;
+    return 0;
 }
 
 static void handle_http_request(HTTPConnection *conn) {
     char date_buf[64];
     get_http_date(date_buf, sizeof(date_buf));
-    
+
+    if (getenv("KRAKER_ACCESS_LOG")) {
+        fprintf(stderr, "%s %s\n", conn->method, conn->uri);
+        fflush(stderr);
+    }
+
     if (strcmp(conn->method, "POST") == 0) {
         char *cl = get_header(conn, "Content-Length");
         if (cl) {
             int content_len = atoi(cl);
             free(cl);
-            
-            if (conn->body_len < content_len) {
-                char *buffer = malloc(content_len + 1);
+
+            if (conn->body_len < (size_t)content_len) {
+                char *buffer = malloc((size_t)content_len + 1);
                 int total_read = 0;
                 while (total_read < content_len) {
-                    int n = conn_read(conn, buffer + total_read, 
-                                      content_len - total_read);
+                    int n = conn_read(conn, buffer + total_read,
+                                      (size_t)content_len - (size_t)total_read);
                     if (n <= 0) break;
                     total_read += n;
                 }
                 buffer[total_read] = '\0';
-                
-                char *new_body = malloc(conn->body_len + total_read + 1);
+
+                char *new_body = malloc(conn->body_len + (size_t)total_read + 1);
                 if (conn->body_len > 0) {
                     memcpy(new_body, conn->body, conn->body_len);
                 }
-                memcpy(new_body + conn->body_len, buffer, total_read);
-                new_body[conn->body_len + total_read] = '\0';
+                memcpy(new_body + conn->body_len, buffer, (size_t)total_read);
+                new_body[conn->body_len + (size_t)total_read] = '\0';
                 conn->body = new_body;
-                conn->body_len += total_read;
+                conn->body_len += (size_t)total_read;
                 free(buffer);
             }
         }
     }
-    
+
     KrakerResponse *resp = kraker_handle_request(conn->method, conn->uri, conn);
-    
-    char response[65536];
-    int len = snprintf(response, sizeof(response),
+    if (!resp) resp = kraker_response_error(500, "Internal Server Error");
+
+    const char *status_text =
+        resp->status_code == 200 ? "OK" :
+        resp->status_code == 201 ? "Created" :
+        resp->status_code == 204 ? "No Content" :
+        resp->status_code == 301 ? "Moved Permanently" :
+        resp->status_code == 302 ? "Found" :
+        resp->status_code == 400 ? "Bad Request" :
+        resp->status_code == 401 ? "Unauthorized" :
+        resp->status_code == 403 ? "Forbidden" :
+        resp->status_code == 404 ? "Not Found" :
+        resp->status_code == 405 ? "Method Not Allowed" :
+        resp->status_code == 409 ? "Conflict" :
+        resp->status_code == 500 ? "Internal Server Error" : "Unknown";
+
+    size_t body_len = resp->body_len ? resp->body_len
+                                     : (resp->body ? strlen(resp->body) : 0);
+    size_t extra_len = resp->extra_headers ? strlen(resp->extra_headers) : 0;
+    size_t head_len = 256 + strlen(resp->content_type ? resp->content_type : "")
+                      + extra_len;
+    char *response = malloc(head_len + body_len + 1);
+    if (!response) {
+        kraker_response_free(resp);
+        return;
+    }
+
+    int len = snprintf(response, head_len,
         "HTTP/1.1 %d %s\r\n"
         "Date: %s\r\n"
         "Server: Kraker/%s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
+        "%s"
         "Connection: close\r\n"
-        "\r\n"
-        "%s",
+        "\r\n",
         resp->status_code,
-        resp->status_code == 200 ? "OK" :
-        resp->status_code == 302 ? "Found" :
-        resp->status_code == 404 ? "Not Found" :
-        resp->status_code == 405 ? "Method Not Allowed" :
-        resp->status_code == 500 ? "Internal Server Error" : "Unknown",
+        status_text,
         date_buf,
         KRAKER_VERSION,
-        resp->content_type,
-        strlen(resp->body),
-        resp->body
+        resp->content_type ? resp->content_type : "application/octet-stream",
+        body_len,
+        extra_len ? resp->extra_headers : ""
     );
-    
-    conn_write(conn, response, len);
-    
+
+    if (body_len && resp->body) {
+        memcpy(response + len, resp->body, body_len);
+        len += (int)body_len;
+    }
+    response[len] = '\0';
+
+    conn_write_all(conn, response, (size_t)len);
+
     server.requests_served++;
-    server.bytes_transferred += len;
-    
+    server.bytes_transferred += (unsigned long)len;
+
     kraker_response_free(resp);
+    free(response);
+}
+
+#define KRAKER_MAX_HEADER_BYTES (64 * 1024)
+
+/* Locate the end of the header block. Returns the number of bytes up to and
+ * including the blank line, or 0 when the block is not complete yet. */
+static size_t find_header_end(const char *buf, size_t len) {
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\n') {
+            if (buf[i + 1] == '\n') return i + 2;
+            if (i + 2 < len && buf[i + 1] == '\r' && buf[i + 2] == '\n')
+                return i + 3;
+        }
+    }
+    return 0;
 }
 
 static void* client_handler(void *arg) {
     HTTPConnection conn = *(HTTPConnection*)arg;
     free(arg);
-    
+
     if (conn.use_tls) {
         if (kraker_tls_accept(conn.sockfd, &conn.ssl) != 0) {
             fprintf(stderr, "kraker tls: handshake failed\n");
@@ -648,31 +942,145 @@ static void* client_handler(void *arg) {
             return NULL;
         }
     }
-    
-    char buffer[65536];
-    int n = conn_read(&conn, buffer, sizeof(buffer) - 1);
-    if (n <= 0) {
+
+    size_t cap = 16384, len = 0;
+    char *buffer = malloc(cap);
+    if (!buffer) {
         if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
         close(conn.sockfd);
         return NULL;
     }
-    buffer[n] = '\0';
-    conn.request = strdup(buffer);
-    conn.request_len = n;
-    
-    if (parse_http_request(&conn)) {
-        handle_http_request(&conn);
-    } else {
-        const char *bad_request = 
+
+    /* Read until the header block is complete. */
+    size_t header_len = 0;
+    for (;;) {
+        header_len = find_header_end(buffer, len);
+        if (header_len) break;
+        if (len >= KRAKER_MAX_HEADER_BYTES) break;
+
+        if (len == cap) {
+            size_t ncap = cap * 2;
+            char *nbuf = realloc(buffer, ncap);
+            if (!nbuf) { free(buffer); goto fail; }
+            buffer = nbuf;
+            cap = ncap;
+        }
+
+        ssize_t n = conn_read(&conn, buffer + len, cap - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+
+    if (!header_len) {
+        free(buffer);
+        goto fail;
+    }
+
+    /* The request is a string for the parser, it needs a terminator. */
+    if (len == cap) {
+        char *nbuf = realloc(buffer, cap + 1);
+        if (!nbuf) {
+            free(buffer);
+            goto fail;
+        }
+        buffer = nbuf;
+        cap += 1;
+    }
+    buffer[len] = '\0';
+
+    conn.request = buffer;
+    conn.request_len = len;
+
+    if (!parse_http_request(&conn)) {
+        const char *bad_request =
             "HTTP/1.1 400 Bad Request\r\n"
             "Content-Type: text/plain\r\n"
             "Content-Length: 11\r\n"
             "\r\n"
             "Bad Request";
         conn_write(&conn, bad_request, strlen(bad_request));
+        free(conn.request);
+        if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
+        close(conn.sockfd);
+        return NULL;
     }
-    
+
+    /* The client may wait for us before it sends the body. */
+    {
+        const char *expect = find_header(conn.headers, conn.headers_end,
+                                         "Expect");
+        if (expect && strcasestr(expect, "100-continue")) {
+            const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+            conn_write(&conn, cont, strlen(cont));
+        }
+    }
+
+    /* Read the rest of the body announced by Content-Length. */
+    {
+        const char *te = find_header(conn.headers, conn.headers_end,
+                                     "Transfer-Encoding");
+
+        if (te && strcasestr(te, "chunked")) {
+            /* The body comes in chunks, they have to be decoded. */
+            char *data = NULL;
+            size_t data_len = 0;
+            size_t body_off = (size_t)(conn.body - buffer);
+
+            if (read_chunked_body(&conn, buffer + body_off,
+                                  len - body_off, &data, &data_len) != 0) {
+                free(conn.request);
+                goto fail;
+            }
+
+            conn.body_alloc = data;
+            conn.body = data;
+            conn.body_len = data_len;
+        } else {
+            const char *cl = find_header(conn.headers, conn.headers_end,
+                                         "Content-Length");
+            if (cl) {
+                long want = atol(cl);
+                if (want > 0 && conn.body_len < (size_t)want) {
+                    size_t need = (size_t)want;
+                    size_t header_off = (size_t)(conn.headers - buffer);
+                    size_t header_end_off = (size_t)(conn.headers_end - buffer);
+                    size_t body_off = (size_t)(conn.body - buffer);
+
+                    while (conn.body_len < need) {
+                        if (len == cap) {
+                            size_t ncap = cap * 2;
+                            if (ncap < need + 1) ncap = need + 1;
+                            char *nbuf = realloc(buffer, ncap);
+                            if (!nbuf) { free(conn.request); goto fail; }
+                            buffer = nbuf;
+                            cap = ncap;
+                            conn.request = buffer;
+                            conn.headers = buffer + header_off;
+                            conn.headers_end = buffer + header_end_off;
+                            conn.body = buffer + body_off;
+                        }
+
+                        ssize_t n = conn_read(&conn, buffer + len, cap - len);
+                        if (n <= 0) break;
+                        len += (size_t)n;
+                        conn.body_len = len - body_off;
+                    }
+                    conn.request_len = len;
+                }
+            }
+        }
+    }
+
+    handle_http_request(&conn);
+
+    free(conn.body_alloc);
     free(conn.request);
+    if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
+    close(conn.sockfd);
+    return NULL;
+
+fail:
+    free(conn.body_alloc);
     if (conn.use_tls) kraker_tls_close(conn.ssl, conn.sockfd);
     close(conn.sockfd);
     return NULL;
@@ -693,13 +1101,15 @@ static void* server_loop(void *arg) {
             continue;
         }
         
-        HTTPConnection *conn = malloc(sizeof(HTTPConnection));
+        HTTPConnection *conn = calloc(1, sizeof(HTTPConnection));
+        if (!conn) {
+            close(client_fd);
+            continue;
+        }
         conn->sockfd = client_fd;
         conn->use_tls = listener->tls;
         conn->ssl = NULL;
         conn->client_addr = client_addr;
-        conn->request = NULL;
-        conn->request_len = 0;
         
         pthread_t thread;
         pthread_create(&thread, NULL, client_handler, conn);
